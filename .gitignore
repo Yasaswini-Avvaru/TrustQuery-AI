@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+backend/.venv/
+backend/venv/
+backend/tmp/
+backend/storage/
+backend/tests/.test-storage/
+
+# Node and build output
+frontend/node_modules/
+frontend/dist/
+
+# Local environment configuration
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Root Python environment and testing cache
+venv/
+.pytest_cache/
+backend/.venv312/
