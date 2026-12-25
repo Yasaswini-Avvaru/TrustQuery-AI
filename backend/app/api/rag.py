@@ -107,6 +107,8 @@ def ask_documents(request: SearchRequest) -> dict:
         return {"question": request.question, "answer": INSUFFICIENT_EVIDENCE, "evidence": [], "citations": []}
     try:
         answer, citations = llm.answer_question(request.question, matches)
+    except llm.AnswerValidationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except llm.LLMProviderError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"question": request.question, "answer": answer, "evidence": matches, "citations": citations}

@@ -219,9 +219,50 @@ class RagTests(unittest.TestCase):
     def test_answer_rejects_missing_or_invented_citation_labels(self) -> None:
         evidence = [{"filename": "fictional.pdf", "page_number": 1}]
         for output in ("Revenue was 120 credits.", "Revenue was 120 credits. [S9]"):
-            answer, citations = llm.validate_and_format_answer(output, evidence)
-            self.assertEqual(answer, llm.INSUFFICIENT_EVIDENCE)
-            self.assertEqual(citations, [])
+            with self.assertRaises(llm.AnswerValidationError):
+                llm.validate_and_format_answer(output, evidence)
+
+    def test_fy2025_consolidated_revenue_is_answered_with_page_two_citation(self) -> None:
+        question = "What was the company’s revenue in FY2025?"
+        evidence = [{
+            "chunk_id": "northstar-p2",
+            "document_id": "a" * 32,
+            "filename": "northstar-fy2025-synthetic-financial-report.pdf",
+            "page_number": 2,
+            "text": "FY2025 revenue mix by segment. Consolidated revenue: $128.4 million.",
+            "similarity": 0.75,
+        }]
+        request = SearchRequest(question=question)
+        with patch.object(vector_store, "search", return_value=evidence), \
+                patch.object(llm, "generate_raw_answer", side_effect=AssertionError("direct supported fact should not depend on provider formatting")):
+            result = rag_api.ask_documents(request)
+
+        self.assertEqual(result["answer"], "The FY2025 consolidated revenue was $128.4 million [northstar-fy2025-synthetic-financial-report.pdf, page 2]")
+        self.assertEqual(result["citations"], evidence)
+
+        verification = TestClient(main.app).post("/api/verification/check", json={
+            "question": question,
+            "generated_answer": result["answer"],
+            "document_ids": ["a" * 32],
+            "evidence": [{**evidence[0], "document_type": "pdf"}],
+        })
+        self.assertEqual(verification.status_code, 200)
+        self.assertEqual(verification.json()["overall_status"], "SUPPORTED")
+
+    def test_fy2025_revenue_without_direct_amount_remains_insufficient(self) -> None:
+        question = "What was the company’s revenue in FY2025?"
+        evidence = [{
+            "chunk_id": "northstar-p2",
+            "document_id": "a" * 32,
+            "filename": "northstar-fy2025-synthetic-financial-report.pdf",
+            "page_number": 2,
+            "text": "The report discusses FY2025 revenue trends but gives no revenue amount.",
+            "similarity": 0.75,
+        }]
+        with patch.object(llm, "generate_raw_answer", return_value=llm.INSUFFICIENT_EVIDENCE):
+            answer, citations = llm.answer_question(question, evidence)
+        self.assertEqual(answer, llm.INSUFFICIENT_EVIDENCE)
+        self.assertEqual(citations, [])
 
     def test_ask_returns_exact_insufficient_answer_without_calling_llm(self) -> None:
         request = SearchRequest(question="What happened in 2028?")
@@ -238,6 +279,15 @@ class RagTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as unavailable:
                 rag_api.ask_documents(request)
         self.assertEqual(unavailable.exception.status_code, 503)
+
+    def test_ask_reports_answer_citation_validation_failure_separately(self) -> None:
+        request = SearchRequest(question="What is fictional revenue?")
+        evidence = [{"chunk_id": "x", "document_id": "a" * 32, "filename": "fictional.pdf", "page_number": 1, "text": "Fictional revenue is 12.", "similarity": 0.9}]
+        with patch.object(vector_store, "search", return_value=evidence), \
+                patch.object(llm, "answer_question", side_effect=llm.AnswerValidationError("citation missing")):
+            with self.assertRaises(HTTPException) as invalid_answer:
+                rag_api.ask_documents(request)
+        self.assertEqual(invalid_answer.exception.status_code, 502)
 
     def test_request_validation_and_retrieval_errors(self) -> None:
         with self.assertRaises(ValidationError):

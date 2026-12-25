@@ -73,9 +73,10 @@ export async function askQuestion(question, topK = undefined) {
       ? payload.detail.map((item) => item?.msg).filter(Boolean).join('; ')
       : payload.detail
     const message = detail || `The Ask request failed with HTTP ${response.status}.`
+    const isAnswerValidationError = response.status === 502 && /answer|citation|source/i.test(message)
     const isProviderError = response.status === 503 && /Gemini|LLM provider|configured LLM provider/i.test(message)
     const error = new Error(message)
-    error.kind = isProviderError ? 'provider' : 'backend'
+    error.kind = isAnswerValidationError ? 'validation' : isProviderError ? 'provider' : 'backend'
     error.status = response.status
     throw error
   }

@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
@@ -15,6 +16,10 @@ logger = logging.getLogger(__name__)
 
 
 class LLMProviderError(RuntimeError):
+    pass
+
+
+class AnswerValidationError(LLMProviderError):
     pass
 
 
@@ -161,6 +166,7 @@ def generate_raw_answer(question: str, evidence: list[dict[str, Any]]) -> str:
 
 def validate_and_format_answer(raw_answer: str, evidence: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
     if raw_answer.strip() == INSUFFICIENT_EVIDENCE:
+        logger.info("RAG answer outcome=insufficient provider_response=insufficient_evidence")
         return INSUFFICIENT_EVIDENCE, []
     source_map = {f"S{number}": item for number, item in enumerate(evidence, start=1)}
     formatted_lines = []
@@ -171,10 +177,12 @@ def validate_and_format_answer(raw_answer: str, evidence: list[dict[str, Any]]) 
             continue
         tokens = re.findall(r"\[(S\d+)\]", line)
         if not tokens or not re.search(r"(?:\[S\d+\]\s*)+$", line):
-            return INSUFFICIENT_EVIDENCE, []
+            logger.warning("RAG answer validation failed reason=missing_or_malformed_source_label")
+            raise AnswerValidationError("The generated answer could not be validated because it lacked a valid source citation.")
         for token in tokens:
             if token not in source_map:
-                return INSUFFICIENT_EVIDENCE, []
+                logger.warning("RAG answer validation failed reason=unknown_source_label")
+                raise AnswerValidationError("The generated answer cited a source that was not retrieved; no answer was returned.")
         formatted = line
         for token in dict.fromkeys(tokens):
             item = source_map[token]
@@ -184,10 +192,82 @@ def validate_and_format_answer(raw_answer: str, evidence: list[dict[str, Any]]) 
                 used.append(item)
         formatted_lines.append(formatted)
     if not formatted_lines:
-        return INSUFFICIENT_EVIDENCE, []
+        logger.warning("RAG answer validation failed reason=empty_answer")
+        raise AnswerValidationError("The generated answer was empty after citation validation.")
     return "\n".join(formatted_lines), used
 
 
+_DIRECT_REVENUE = re.compile(
+    r"\b(?P<label>consolidated\s+revenue|net\s+revenue|revenue)\s*:\s*"
+    r"(?P<currency>USD\s*|\$)?(?P<value>\d[\d,]*(?:\.\d+)?)\s*"
+    r"(?P<scale>million|billion|thousand)\b",
+    re.IGNORECASE,
+)
+
+
+def _direct_fy_revenue_answer(question: str, evidence: list[dict[str, Any]]) -> str | None:
+    if not re.search(r"\brevenue\b", question, re.IGNORECASE):
+        return None
+    year_match = re.search(r"\b(?:FY\s*|fiscal\s+year(?:\s+ended)?\s*)(20\d{2})\b", question, re.IGNORECASE)
+    if not year_match:
+        return None
+    year = year_match.group(1)
+    candidates = []
+    for source_number, item in enumerate(evidence, start=1):
+        text = str(item.get("text", ""))
+        year_positions = [match.start() for match in re.finditer(rf"\b(?:FY\s*)?{year}\b", text, re.IGNORECASE)]
+        if not year_positions:
+            continue
+        for match in _DIRECT_REVENUE.finditer(text):
+            if min(abs(match.start() - position) for position in year_positions) > 400:
+                continue
+            label = " ".join(match.group("label").casefold().split())
+            if re.search(r"\bnet\s+revenue\b", question, re.IGNORECASE) and label != "net revenue":
+                continue
+            if not re.search(r"\bnet\s+revenue\b", question, re.IGNORECASE) and label == "net revenue":
+                continue
+            try:
+                value = Decimal(match.group("value").replace(",", ""))
+            except InvalidOperation:
+                continue
+            candidates.append((
+                0 if label == "consolidated revenue" else 1,
+                min(abs(match.start() - position) for position in year_positions),
+                value,
+                match.group("scale").casefold(),
+                match.group("currency"),
+                source_number,
+                item,
+                label,
+            ))
+    if not candidates:
+        return None
+
+    preferred_label = min(candidate[0] for candidate in candidates)
+    candidates = [candidate for candidate in candidates if candidate[0] == preferred_label]
+    distinct_values = {(candidate[2], candidate[3], candidate[4].strip().casefold()) for candidate in candidates}
+    if len(distinct_values) != 1:
+        logger.info("RAG direct lookup skipped reason=conflicting_revenue_values period=%s", year)
+        return None
+
+    selected = min(candidates, key=lambda candidate: (candidate[1], candidate[5]))
+    _, _, value, scale, currency, source_number, source, label = selected
+    prefix = "$" if currency.strip() == "$" else ("USD " if currency.strip().casefold() == "usd" else "")
+    formatted_value = format(value, "f")
+    if "." in formatted_value:
+        formatted_value = formatted_value.rstrip("0").rstrip(".")
+    logger.info(
+        "RAG answer outcome=direct_evidence_lookup metric=revenue period=%s document_id=%s page_number=%s",
+        year,
+        source.get("document_id", "unknown"),
+        source.get("page_number", "unknown"),
+    )
+    return f"The FY{year} {label} was {prefix}{formatted_value} {scale} [S{source_number}]"
+
+
 def answer_question(question: str, evidence: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    direct_answer = _direct_fy_revenue_answer(question, evidence)
+    if direct_answer:
+        return validate_and_format_answer(direct_answer, evidence)
     raw_answer = generate_raw_answer(question, evidence)
     return validate_and_format_answer(raw_answer, evidence)
