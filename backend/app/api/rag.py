@@ -1,5 +1,7 @@
 import os
 import re
+import logging
+from time import perf_counter
 
 from fastapi import APIRouter, HTTPException
 
@@ -11,6 +13,7 @@ from app.services.rag.embeddings import EmbeddingError
 from app.services.rag.vector_store import VectorStoreError
 
 router = APIRouter(prefix="/api/rag", tags=["RAG"])
+logger = logging.getLogger(__name__)
 INSUFFICIENT_EVIDENCE = llm.INSUFFICIENT_EVIDENCE
 
 
@@ -43,6 +46,7 @@ def _retrieve(request: SearchRequest) -> list[dict]:
 
 @router.post("/index/{document_id}", response_model=IndexResponse)
 def index_pdf_document(document_id: str) -> dict:
+    started_at = perf_counter()
     record = _find_document(document_id)
     metadata = record["metadata"]
     if metadata.get("file_type") != "pdf":
@@ -52,13 +56,43 @@ def index_pdf_document(document_id: str) -> dict:
         vector_store.set_status(document_id, "Failed", "empty_text")
         raise HTTPException(status_code=422, detail="The PDF has no extractable text to index.")
     try:
+        logger.info("RAG indexing started document_id=%s page_count=%d", document_id, len(pages))
         vector_store.set_status(document_id, "Processing")
         chunks = chunk_pdf_pages(document_id, metadata["name"], pages)
+        logger.info("RAG chunks ready document_id=%s chunk_count=%d", document_id, len(chunks))
         result = vector_store.index_document(document_id, metadata["name"], chunks)
+        logger.info(
+            "RAG indexing completed document_id=%s chunk_count=%d reused=%s elapsed_seconds=%.2f",
+            document_id,
+            result["chunk_count"],
+            result["reused"],
+            perf_counter() - started_at,
+        )
         return {"document_id": document_id, **result}
     except (EmbeddingError, VectorStoreError, ValueError) as exc:
         vector_store.set_status(document_id, "Failed", "indexing_failed")
-        raise HTTPException(status_code=503, detail="The PDF could not be indexed. Check the embedding model configuration.") from exc
+        logger.exception(
+            "RAG indexing failed document_id=%s elapsed_seconds=%.2f failure_type=%s",
+            document_id,
+            perf_counter() - started_at,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="PDF indexing failed while loading the embedding model, generating embeddings, or writing the FAISS index. Check backend logs for the failure stage.",
+        ) from exc
+    except Exception as exc:
+        try:
+            vector_store.set_status(document_id, "Failed", "internal_indexing_error")
+        except Exception:
+            logger.exception("Could not save failed RAG indexing status document_id=%s", document_id)
+        logger.exception(
+            "Unexpected RAG indexing failure document_id=%s elapsed_seconds=%.2f failure_type=%s",
+            document_id,
+            perf_counter() - started_at,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="An internal backend error interrupted PDF indexing. Check backend logs.") from exc
 
 
 @router.post("/search", response_model=SearchResponse)

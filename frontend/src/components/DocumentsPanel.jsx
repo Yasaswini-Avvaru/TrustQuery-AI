@@ -29,6 +29,7 @@ export default function DocumentsPanel({ documents: sharedDocuments, onDocuments
     const result = await getDocuments()
     setDocuments(result.documents)
     onDocumentsChange?.(result.documents)
+    return result.documents
   }
 
   const patchDocument = (id, changes) => {
@@ -106,8 +107,30 @@ export default function DocumentsPanel({ documents: sharedDocuments, onDocuments
       patchDocument(document.id, { rag_status: result.status })
       setNotice({ type: 'success', text: `${document.name} indexed into ${result.chunk_count} PDF passage${result.chunk_count === 1 ? '' : 's'}${result.reused ? ' (existing embeddings reused).' : '.'}` })
     } catch (error) {
-      patchDocument(document.id, { rag_status: 'Failed' })
-      setNotice({ type: 'error', text: error.message })
+      try {
+        const latestDocuments = await refresh()
+        const latest = latestDocuments.find((item) => item.id === document.id)
+        if (latest?.rag_status === 'Indexed') {
+          setNotice({ type: 'success', text: `${document.name} is indexed. The request connection ended before its response arrived, but the backend confirms completion.` })
+          return
+        }
+        const statusText = latest?.rag_status
+          ? ` Backend status is ${latest.rag_status}; indexing is not being reported as successful.`
+          : ' The backend did not return this document in its status refresh.'
+        const kindText = error.kind === 'network'
+          ? error.message
+          : error.kind === 'backend'
+            ? `The backend returned HTTP ${error.status || 'error'} during indexing: ${error.message}`
+            : error.kind === 'response'
+              ? error.message
+              : `Indexing was rejected (HTTP ${error.status || 'error'}): ${error.message}`
+        setNotice({ type: 'error', text: `${kindText}${statusText}` })
+      } catch (statusError) {
+        setNotice({
+          type: 'error',
+          text: `${error.message} The backend status could not be refreshed (${statusError.message}); the indexing result is unconfirmed.`,
+        })
+      }
     }
   }
 
