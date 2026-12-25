@@ -17,7 +17,7 @@ from app.services import storage
 from app.services.rag import chunking, embeddings, llm, vector_store
 
 
-def fixed_embedding(texts: list[str]) -> np.ndarray:
+def fixed_embedding(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> np.ndarray:
     vectors = []
     for text in texts:
         normalized = text.lower()
@@ -86,6 +86,52 @@ class RagTests(unittest.TestCase):
         np.testing.assert_array_equal(vectors, np.asarray([[0.6, 0.8]], dtype=np.float32))
         self.assertAlmostEqual(float(np.linalg.norm(vectors[0])), 1.0)
         self.assertTrue(model.options["normalize_embeddings"])
+
+    def test_gemini_embeddings_batch_and_use_retrieval_query_task(self) -> None:
+        class FakeResponse:
+            def __init__(self, body: dict) -> None:
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def read(self) -> bytes:
+                import json
+                return json.dumps(self.body).encode("utf-8")
+
+        requests = []
+
+        def fake_urlopen(request, timeout):
+            import json
+            payload = json.loads(request.data.decode("utf-8"))
+            requests.append((request, timeout, payload))
+            vectors = [[3.0, 4.0] + [0.0] * 126 for _ in payload["requests"]]
+            return FakeResponse({"embeddings": [{"values": vector} for vector in vectors]})
+
+        env = {
+            "RAG_EMBEDDING_PROVIDER": "gemini",
+            "RAG_EMBEDDING_MODEL": "gemini-embedding-001",
+            "RAG_EMBEDDING_DIMENSION": "128",
+            "GEMINI_API_KEY": "fictional-test-key",
+        }
+        with patch.dict("os.environ", env), patch.object(embeddings.urllib.request, "urlopen", side_effect=fake_urlopen):
+            vectors = embeddings.embed_texts([f"question {index}" for index in range(33)], task_type="RETRIEVAL_QUERY")
+
+        self.assertEqual(vectors.shape, (33, 128))
+        self.assertEqual(len(requests), 2)
+        self.assertEqual([len(call[2]["requests"]) for call in requests], [32, 1])
+        self.assertTrue(all(item["taskType"] == "RETRIEVAL_QUERY" for _, _, payload in requests for item in payload["requests"]))
+        self.assertTrue(all(request.get_header("X-goog-api-key") for request, _, _ in requests))
+        self.assertTrue(all("fictional-test-key" not in request.full_url for request, _, _ in requests))
+        np.testing.assert_allclose(np.linalg.norm(vectors, axis=1), np.ones(33), atol=1e-6)
+
+    def test_gemini_embeddings_fail_clearly_without_backend_key(self) -> None:
+        with patch.dict("os.environ", {"RAG_EMBEDDING_PROVIDER": "gemini", "GEMINI_API_KEY": ""}):
+            with self.assertRaisesRegex(embeddings.EmbeddingError, "GEMINI_API_KEY is not configured"):
+                embeddings.embed_texts(["fictional document text"])
 
     def test_vector_index_search_reuse_and_unrelated_filter(self) -> None:
         doc_id = "c" * 32

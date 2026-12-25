@@ -147,7 +147,7 @@ def index_document(document_id: str, filename: str, chunks: list[dict[str, Any]]
 def search(question: str, top_k: int, min_similarity: float, document_ids: set[str] | None = None) -> list[dict[str, Any]]:
     with _lock:
         try:
-            query = embed_texts([question])
+            query = embed_texts([question], task_type="RETRIEVAL_QUERY")
             if query.shape[0] != 1 or query.shape[1] < 1:
                 raise VectorStoreError("The question embedding is empty.")
             results = []
