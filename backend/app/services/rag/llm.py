@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,31 +37,53 @@ def _request_json(
     except ValueError:
         raise LLMProviderError("LLM_REQUEST_TIMEOUT_SECONDS must be between 5 and 180 seconds.") from None
 
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
-        if not isinstance(body, dict):
-            raise json.JSONDecodeError("Expected a JSON object", "", 0)
-        return body
-    except urllib.error.HTTPError as exc:
-        logger.warning("LLM provider rejected request provider=%s http_status=%d", provider, exc.code)
-        raise LLMProviderError(f"The {provider} provider returned HTTP {exc.code}.") from None
-    except (TimeoutError, socket.timeout):
-        logger.warning("LLM provider request timed out provider=%s timeout_seconds=%.1f", provider, timeout)
-        raise LLMProviderError(f"The {provider} provider timed out after {timeout:g} seconds.") from None
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+            if not isinstance(body, dict):
+                raise json.JSONDecodeError("Expected a JSON object", "", 0)
+            return body
+        except urllib.error.HTTPError as exc:
+            if exc.code in {500, 502, 503, 504} and attempt < max_attempts:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    delay = min(5.0, max(0.0, float(retry_after))) if retry_after else float(2 ** (attempt - 1))
+                except ValueError:
+                    delay = float(2 ** (attempt - 1))
+                logger.warning(
+                    "LLM provider temporarily unavailable; retrying provider=%s http_status=%d attempt=%d/%d delay_seconds=%.1f",
+                    provider,
+                    exc.code,
+                    attempt,
+                    max_attempts,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            logger.warning("LLM provider request failed provider=%s http_status=%d attempts=%d", provider, exc.code, attempt)
+            if exc.code in {500, 502, 503, 504}:
+                raise LLMProviderError(f"The {provider} provider remained unavailable after {attempt} attempts (HTTP {exc.code}). Try again shortly.") from None
+            raise LLMProviderError(f"The {provider} provider returned HTTP {exc.code}.") from None
+        except (TimeoutError, socket.timeout):
             logger.warning("LLM provider request timed out provider=%s timeout_seconds=%.1f", provider, timeout)
             raise LLMProviderError(f"The {provider} provider timed out after {timeout:g} seconds.") from None
-        reason_type = type(exc.reason).__name__
-        logger.warning("LLM provider connection failed provider=%s reason_type=%s", provider, reason_type)
-        raise LLMProviderError(f"Could not connect to the {provider} provider. Check backend network access and try again.") from None
-    except json.JSONDecodeError:
-        logger.warning("LLM provider returned invalid JSON provider=%s", provider)
-        raise LLMProviderError(f"The {provider} provider returned an unreadable response.") from None
-    except OSError as exc:
-        logger.warning("LLM provider network request failed provider=%s error_type=%s", provider, type(exc).__name__)
-        raise LLMProviderError(f"The {provider} provider connection was interrupted. Try again.") from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                logger.warning("LLM provider request timed out provider=%s timeout_seconds=%.1f", provider, timeout)
+                raise LLMProviderError(f"The {provider} provider timed out after {timeout:g} seconds.") from None
+            reason_type = type(exc.reason).__name__
+            logger.warning("LLM provider connection failed provider=%s reason_type=%s", provider, reason_type)
+            raise LLMProviderError(f"Could not connect to the {provider} provider. Check backend network access and try again.") from None
+        except json.JSONDecodeError:
+            logger.warning("LLM provider returned invalid JSON provider=%s", provider)
+            raise LLMProviderError(f"The {provider} provider returned an unreadable response.") from None
+        except OSError as exc:
+            logger.warning("LLM provider network request failed provider=%s error_type=%s", provider, type(exc).__name__)
+            raise LLMProviderError(f"The {provider} provider connection was interrupted. Try again.") from None
+
+    raise LLMProviderError(f"The {provider} provider could not complete the request.")
 
 
 def _prompt(question: str, evidence: list[dict[str, Any]]) -> str:

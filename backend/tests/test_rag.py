@@ -278,6 +278,25 @@ class RagTests(unittest.TestCase):
                 llm._request_json("https://provider.invalid", {}, {}, provider="Gemini")
         self.assertIn("Could not connect to the Gemini provider", str(error.exception))
 
+    def test_provider_retries_temporary_503_and_returns_success(self) -> None:
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        unavailable = urllib.error.HTTPError("https://provider.invalid", 503, "unavailable", {}, None)
+        with patch("urllib.request.urlopen", side_effect=[unavailable, FakeResponse()]) as request, \
+                patch.object(llm.time, "sleep") as sleep:
+            result = llm._request_json("https://provider.invalid", {}, {}, provider="Gemini")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(1.0)
+
     def test_gemini_provider_response_is_parsed(self) -> None:
         env = {"LLM_PROVIDER": "gemini", "LLM_MODEL": "gemini-3.8-flash", "GEMINI_API_KEY": "fictional-test-key"}
         response = {"candidates": [{"content": {"parts": [{"text": "Fictional revenue was 120 credits. [S1]"}]}}]}
