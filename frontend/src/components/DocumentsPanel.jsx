@@ -114,6 +114,14 @@ export default function DocumentsPanel({ documents: sharedDocuments, onDocuments
           setNotice({ type: 'success', text: `${document.name} is indexed. The request connection ended before its response arrived, but the backend confirms completion.` })
           return
         }
+        if (error.kind === 'network' && latest?.rag_status === 'Processing') {
+          // A synchronous indexing request may continue after the browser loses
+          // its connection. Processing is not proof that it is still running or
+          // that it completed, so require an explicit status refresh.
+          patchDocument(document.id, { rag_status: 'Unknown' })
+          setNotice({ type: 'error', text: `${error.message} The backend last reported Processing, but completion is unconfirmed. Wait for the service to recover, then use Refresh before retrying.` })
+          return
+        }
         const statusText = latest?.rag_status
           ? ` Backend status is ${latest.rag_status}; indexing is not being reported as successful.`
           : ' The backend did not return this document in its status refresh.'
@@ -126,6 +134,7 @@ export default function DocumentsPanel({ documents: sharedDocuments, onDocuments
               : `Indexing was rejected (HTTP ${error.status || 'error'}): ${error.message}`
         setNotice({ type: 'error', text: `${kindText}${statusText}` })
       } catch (statusError) {
+        patchDocument(document.id, { rag_status: 'Unknown' })
         setNotice({
           type: 'error',
           text: `${error.message} The backend status could not be refreshed (${statusError.message}); the indexing result is unconfirmed.`,
@@ -172,7 +181,7 @@ export default function DocumentsPanel({ documents: sharedDocuments, onDocuments
             {visibleDocuments.map((document) => <div key={document.id} className="source-row group">
               {fileIcon(document.file_type)}
               <div className="min-w-0 flex-1"><button type="button" className="block max-w-full truncate text-left text-sm font-medium" onClick={() => openPreview(document)}>{document.name}</button><p className="text-xs text-slate-500">{formatBytes(document.size_bytes)} · {document.status}</p>{document.file_type === 'pdf' ? <span className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium ${document.rag_status === 'Indexed' ? 'bg-emerald-50 text-emerald-700' : document.rag_status === 'Failed' ? 'bg-rose-50 text-rose-700' : document.rag_status === 'Processing' ? 'bg-blue-50 text-blue-700' : 'bg-slate-100 text-slate-600'}`}>{document.rag_status || 'Pending'}</span> : <p className="text-[10px] text-slate-400">RAG indexing is for PDFs</p>}</div>
-              {document.file_type === 'pdf' && <button type="button" disabled={document.rag_status === 'Processing'} onClick={() => startIndex(document)} className="inline-flex shrink-0 items-center gap-1 rounded-md border border-blue-100 px-2 py-1.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50" aria-label={`${document.rag_status === 'Indexed' ? 'Re-index' : 'Index'} ${document.name}`}><Sparkles size={13} />{document.rag_status === 'Indexed' ? 'Re-index' : 'Index'}</button>}
+              {document.file_type === 'pdf' && <button type="button" disabled={['Processing', 'Unknown'].includes(document.rag_status)} onClick={() => startIndex(document)} className="inline-flex shrink-0 items-center gap-1 rounded-md border border-blue-100 px-2 py-1.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50" aria-label={`${document.rag_status === 'Indexed' ? 'Re-index' : document.rag_status === 'Unknown' ? 'Refresh status before indexing' : 'Index'} ${document.name}`}><Sparkles size={13} />{document.rag_status === 'Indexed' ? 'Re-index' : document.rag_status === 'Unknown' ? 'Status unknown' : 'Index'}</button>}
               {document.status === 'completed' && <Check size={15} className="text-emerald-500" />}
               <button type="button" onClick={() => removeDocument(document)} className="rounded p-1 text-slate-400 opacity-70 hover:bg-rose-50 hover:text-rose-600" aria-label={`Delete ${document.name}`}><Trash2 size={15} /></button>
             </div>)}
