@@ -263,7 +263,20 @@ class RagTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=failure):
             with self.assertRaises(llm.LLMProviderError) as error:
                 llm._request_json("https://provider.invalid", {}, {})
-        self.assertEqual(str(error.exception), "The configured LLM provider returned HTTP 403.")
+        self.assertEqual(str(error.exception), "The LLM provider returned HTTP 403.")
+
+    def test_provider_timeout_has_a_specific_error_without_request_details(self) -> None:
+        with patch("urllib.request.urlopen", side_effect=TimeoutError):
+            with self.assertRaises(llm.LLMProviderError) as error:
+                llm._request_json("https://provider.invalid", {}, {}, provider="Gemini")
+        self.assertEqual(str(error.exception), "The Gemini provider timed out after 90 seconds.")
+
+    def test_provider_connection_failure_has_a_specific_error(self) -> None:
+        failure = urllib.error.URLError(ConnectionRefusedError())
+        with patch("urllib.request.urlopen", side_effect=failure):
+            with self.assertRaises(llm.LLMProviderError) as error:
+                llm._request_json("https://provider.invalid", {}, {}, provider="Gemini")
+        self.assertIn("Could not connect to the Gemini provider", str(error.exception))
 
     def test_gemini_provider_response_is_parsed(self) -> None:
         env = {"LLM_PROVIDER": "gemini", "LLM_MODEL": "gemini-3.8-flash", "GEMINI_API_KEY": "fictional-test-key"}

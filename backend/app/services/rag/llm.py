@@ -1,6 +1,8 @@
 import json
+import logging
 import os
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -8,13 +10,19 @@ from typing import Any
 
 
 INSUFFICIENT_EVIDENCE = "Insufficient evidence in the uploaded documents to answer this question."
+logger = logging.getLogger(__name__)
 
 
 class LLMProviderError(RuntimeError):
     pass
 
 
-def _request_json(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+def _request_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    provider: str = "LLM",
+) -> dict[str, Any]:
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -22,12 +30,37 @@ def _request_json(url: str, payload: dict[str, Any], headers: dict[str, str]) ->
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
-            return json.loads(response.read().decode("utf-8"))
+        timeout = float(os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", "90"))
+        if not 5 <= timeout <= 180:
+            raise ValueError
+    except ValueError:
+        raise LLMProviderError("LLM_REQUEST_TIMEOUT_SECONDS must be between 5 and 180 seconds.") from None
+
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        if not isinstance(body, dict):
+            raise json.JSONDecodeError("Expected a JSON object", "", 0)
+        return body
     except urllib.error.HTTPError as exc:
-        raise LLMProviderError(f"The configured LLM provider returned HTTP {exc.code}.") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise LLMProviderError("The configured LLM provider could not complete the request.") from exc
+        logger.warning("LLM provider rejected request provider=%s http_status=%d", provider, exc.code)
+        raise LLMProviderError(f"The {provider} provider returned HTTP {exc.code}.") from None
+    except (TimeoutError, socket.timeout):
+        logger.warning("LLM provider request timed out provider=%s timeout_seconds=%.1f", provider, timeout)
+        raise LLMProviderError(f"The {provider} provider timed out after {timeout:g} seconds.") from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            logger.warning("LLM provider request timed out provider=%s timeout_seconds=%.1f", provider, timeout)
+            raise LLMProviderError(f"The {provider} provider timed out after {timeout:g} seconds.") from None
+        reason_type = type(exc.reason).__name__
+        logger.warning("LLM provider connection failed provider=%s reason_type=%s", provider, reason_type)
+        raise LLMProviderError(f"Could not connect to the {provider} provider. Check backend network access and try again.") from None
+    except json.JSONDecodeError:
+        logger.warning("LLM provider returned invalid JSON provider=%s", provider)
+        raise LLMProviderError(f"The {provider} provider returned an unreadable response.") from None
+    except OSError as exc:
+        logger.warning("LLM provider network request failed provider=%s error_type=%s", provider, type(exc).__name__)
+        raise LLMProviderError(f"The {provider} provider connection was interrupted. Try again.") from None
 
 
 def _prompt(question: str, evidence: list[dict[str, Any]]) -> str:
@@ -67,7 +100,7 @@ def generate_raw_answer(question: str, evidence: list[dict[str, Any]]) -> str:
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0, "maxOutputTokens": 512},
         }
-        response = _request_json(url, payload, {})
+        response = _request_json(url, payload, {}, provider="Gemini")
         try:
             parts = response["candidates"][0]["content"]["parts"]
             text = "".join(part.get("text", "") for part in parts).strip()
@@ -86,7 +119,12 @@ def generate_raw_answer(question: str, evidence: list[dict[str, Any]]) -> str:
                 {"role": "user", "content": prompt},
             ],
         }
-        response = _request_json(f"{base_url}/chat/completions", payload, {"Authorization": f"Bearer {api_key}"})
+        response = _request_json(
+            f"{base_url}/chat/completions",
+            payload,
+            {"Authorization": f"Bearer {api_key}"},
+            provider="OpenAI-compatible",
+        )
         try:
             text = response["choices"][0]["message"]["content"].strip()
         except (KeyError, IndexError, TypeError, AttributeError) as exc:
